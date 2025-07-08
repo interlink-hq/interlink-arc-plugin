@@ -6,6 +6,7 @@ import logging
 import yaml
 import argparse
 import re
+import shlex
 
 parser = argparse.ArgumentParser()
 
@@ -83,6 +84,30 @@ def prepare_envs(container):
     except Exception as e:
         logging.info(f"There is some problem with your env variables: {e}")
         return [""]
+
+def prepare_env_file(container, metadata, env_file_name="jlab.env"):
+    env_file_name = f"{metadata['name']}-{metadata['uid']}_env.env"
+    env_file_path = os.path.join(
+        InterLinkConfigInst['DataRootFolder'],
+        env_file_name
+    )
+    lines = []
+    try:
+        for env_var in container.get("env", []):
+            name = env_var["name"]
+            raw_val = env_var.get("value") or ""
+            safe_val = shlex.quote(raw_val)
+            lines.append(f"{name}={safe_val}")
+
+        with open(env_file_path, "w") as fp:
+            fp.write("\n".join(lines) + "\n")
+        os.chmod(env_file_path, 0o777)
+        logging.info(f"Wrote env file to {env_file_path}")
+
+        return (["--env-file", env_file_name], env_file_path)
+    except Exception as e:
+        logging.error(f"Failed to write env file: {e}")
+        return ([], None)
 
 def prepare_mounts(pod, container_standalone):
     mounts = ["--bind"]
@@ -300,70 +325,89 @@ def parse_string_with_suffix(value_str):
         print("Unrecognized memory value, setting it to 1 MB")
         return 1
 
-
-
 def produce_arc_singularity_script(containers, metadata, commands, input_files):
-    executable_path = f"./{InterLinkConfigInst['DataRootFolder']}/{metadata['name']}-{metadata['uid']}.sh"
-    sub_path = f"./{InterLinkConfigInst['DataRootFolder']}/{metadata['name']}-{metadata['uid']}.jdl"
+    input_files = [f for f in input_files if f]
+    if not input_files:
+        input_files = [""]
+
+    logging.warning(f"Input files to stage: {input_files}")
+
+    executable_path = f"./{InterLinkConfigInst['DataRootFolder']}/" \
+                      f"{metadata['name']}-{metadata['uid']}.sh"
+    sub_path = f"./{InterLinkConfigInst['DataRootFolder']}/" \
+               f"{metadata['name']}-{metadata['uid']}.jdl"
 
     requested_cpus = 0
     requested_memory = 0
     for c in containers:
-        if "resources" in c.keys():
-            if "requests" in c["resources"].keys():
-                if "cpu" in c["resources"]["requests"].keys():
-                    requested_cpus += int(c["resources"]["requests"]["cpu"])
-                if "memory" in c["resources"]["requests"].keys():
-                    requested_memory += parse_string_with_suffix(
-                        c["resources"]["requests"]["memory"])
-    if requested_cpus == 0:
-        requested_cpus = 1
-    if requested_memory == 0:
-        requested_memory = 1
+        reqs = c.get("resources", {}).get("requests", {})
+        requested_cpus += int(reqs.get("cpu", 0))
+        requested_memory += parse_string_with_suffix(reqs.get("memory", "0"))
+    requested_cpus   = requested_cpus   or 1
+    requested_memory = requested_memory or 1
 
     prefix_ = f"\n{InterLinkConfigInst['CommandPrefix']}"
+
     try:
         with open(executable_path, "w") as f:
             batch_macros = """#!/bin/bash
-"""
+"""            
             commands_joined = [prefix_]
             for i in range(0, len(commands)):
-                if i > 0: 
+                if i > 0:
                     if "-c" in commands[i-1]:
-                        commands[i] = "\'" + commands[i] + "\'"                    
+                        commands[i] = "\"" + commands[i] + "\"" 
             commands_joined.append(" ".join(commands))
+            cleaned = []
+            for cmd in commands_joined:
+                c = re.sub(r'\s*""\s*', ' ', cmd)
+                c = re.sub(r' {2,}', ' ', c)
+                cleaned.append(c.strip())
+
+            commands_joined = cleaned
+            logging.warning(f"Commands to be executed: {commands_joined}")
             f.write(batch_macros + "\n" + "\n".join(commands_joined))
-        print("input files are ", input_files)
-        if len(input_files) == 1:
-            if input_files[0] == "":
-                job = f"""
+
+        logging.warning(f"Wrapper script written to {executable_path}")
+        os.chmod(executable_path, 0o777)
+    except Exception as e:
+        logging.error(f"Unable to prepare the wrapper script: {e}")
+        raise
+
+    # build the JDL with exactly two cases
+    if len(input_files) == 1 and input_files[0] == "":
+        # no files to stage
+        job = f"""
 &( executable = "{executable_path}" )
-( jobname = "wn" )
-( stdout = "stdout" )
-( stderr = "stderr" )
-( gmlog = "gmlog" )
-( memory = "{requested_memory}")
+( jobname    = "wn" )
+( stdout     = "stdout" )
+( stderr     = "stderr" )
+( gmlog      = "gmlog" )
+( memory     = "{requested_memory}" )
 """
-        else:
-            input_string = ""
-            for file_ in input_files:
-                input_string = input_string + f'("{file_.split("/")[-1]}" "{file_}") '
-            job = f"""
+    else:
+        # one or more real files
+        input_string = ""
+        for file_ in input_files:
+            basename = file_.split("/")[-1]
+            input_string += f'("{basename}" "{file_}") '
+        job = f"""
 &( executable = "{executable_path}" )
-( jobname = "wn" )
-( stdout = "stdout" )
-( stderr = "stderr" )
-( gmlog = "gmlog" )
+( jobname    = "wn" )
+( stdout     = "stdout" )
+( stderr     = "stderr" )
+( gmlog      = "gmlog" )
 ( inputFiles = {input_string} )
-( memory = "{requested_memory}")
+( memory     = "{requested_memory}" )
 """
 
-        print(job)
+    # write out and return
+    try:
         with open(sub_path, "w") as f_:
             f_.write(job)
-        os.chmod(executable_path, 0o0777)
     except Exception as e:
-        logging.error(f"Unable to prepare the job: {e}")
+        logging.error(f"Unable to write JDL {sub_path}: {e}")
+        raise
 
     return sub_path
 
@@ -433,6 +477,10 @@ def delete_pod(pod):
         f"{InterLinkConfigInst['DataRootFolder']}{pod['metadata']['name']}-{pod['metadata']['uid']}.sh")
     os.remove(
         f"{InterLinkConfigInst['DataRootFolder']}{pod['metadata']['name']}-{pod['metadata']['uid']}.jdl")
+    os.remove(
+        f"{InterLinkConfigInst['DataRootFolder']}{pod['metadata']['name']}-{pod['metadata']['uid']}_env.env"
+    )
+    
 
     return preprocessed
 
@@ -476,7 +524,8 @@ def SubmitHandler():
                 f"Beginning script generation for container {container['name']}"
             )
             commstr1 = ["singularity", "exec"]
-            envs = prepare_envs(container)
+            #envs = prepare_envs(container)
+            env_flags, env_path = prepare_env_file(container, metadata)
             image = ""
             mounts = [""]
             singularity_options = metadata.get("annotations", {}).get(
@@ -515,6 +564,8 @@ def SubmitHandler():
             for mount in mounts[-1].split(","):
                 if not "/cvmfs" in mount:
                     input_files.append(mount.split(":")[0])
+            if env_path:
+                input_files.append(env_path)
             local_mounts = ["--bind", ""]
             for mount in (mounts[-1].split(","))[:-1]:
                 if "/cvmfs" not in mount:
@@ -543,7 +594,8 @@ def SubmitHandler():
                     [pre_exec] 
                     + commstr1
                     + [singularity_options]
-                    + envs
+                    #+ envs
+                    + env_flags
                     + local_mounts
                     + [image]
                     + container["command"]
@@ -554,7 +606,8 @@ def SubmitHandler():
                     [pre_exec] 
                     + commstr1 
                     + [singularity_options]
-                    + envs 
+                    #+ envs 
+                    + env_flags
                     + local_mounts 
                     + [image] 
                     + container["command"]
@@ -564,7 +617,8 @@ def SubmitHandler():
                     [pre_exec]  
                     + commstr1
                     + [singularity_options] 
-                    + envs 
+                    #+ envs 
+                    + env_flags
                     + local_mounts 
                     + [image] 
                     + container["args"]
@@ -574,7 +628,8 @@ def SubmitHandler():
                     [pre_exec]  
                     + commstr1 
                     + [singularity_options]
-                    + envs 
+                    #+ envs 
+                    + env_flags
                     + local_mounts 
                     + [image]
                 )
